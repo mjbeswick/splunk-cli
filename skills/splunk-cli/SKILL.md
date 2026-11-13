@@ -41,12 +41,33 @@ queries.
 
 ## Authentication and safety
 
-Search commands require an already configured profile, token/cookie environment,
-or an explicitly requested `--chrome-auth` session. Do not request or expose
-secrets in chat or command output. Configure a local profile with
-`splunk config set-token <TOKEN>` or `splunk config set-cookie --cookie <COOKIE>
---form-key <KEY>`. `splunk config show` redacts secrets. Never use Chrome auth
-unless the user has requested that interactive sign-in path.
+Search commands need a working credential: a configured profile, a token/cookie
+environment variable, or a browser session from `--chrome-auth`. Do not request,
+print, or echo secrets in chat or command output. `splunk config show` redacts
+secrets.
+
+Authenticate automatically when a command needs it:
+
+1. Use the configured profile or environment credentials first. Do not add
+   `--chrome-auth` when a working credential already exists.
+2. If the command fails with `Not authenticated`, `Authentication failed (401/403)`,
+   or `Splunk session expired or was rejected`, retry the same command once with
+   `--chrome-auth` (for example, `splunk --chrome-auth search '...'`). The CLI
+   opens its dedicated Chrome window at the Splunk login page and waits up to
+   five minutes for the user to sign in. Tell the user a sign-in window is open,
+   then wait for the command to finish.
+3. If the command reports `Chrome session was refreshed; rerun this command`,
+   rerun the same command once. Do this for `search-async` and other commands
+   that dispatch jobs too, so the refreshed session is used.
+4. If the retry still fails, or the sign-in window times out, stop and report the
+   exact error. Do not loop and do not try other auth paths.
+
+Never type, request, or store credentials yourself. Do not run
+`splunk config set-token` or `splunk config set-cookie` with values from the
+agent, and do not use the bearer token or cookie in command arguments. The user
+completes sign-in in the browser. Only the user should configure a long-lived
+profile, by running `splunk config set-token <TOKEN>` or `splunk config
+set-cookie --cookie <COOKIE> --form-key <KEY>` themselves.
 
 Skill listing, showing, and installation are local operations and require no
 Splunk credentials or network access.
