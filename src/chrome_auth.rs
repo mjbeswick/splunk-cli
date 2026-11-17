@@ -121,12 +121,12 @@ pub async fn open_login_and_wait(
     );
 
     let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
-    let mut previous_candidate: Option<(String, String)> = None;
     loop {
-        let current = cookies_for_host(&mut cdp, base_url).await?.filter(|auth| {
-            previous_auth.is_none_or(|(cookie, _)| session_changed(cookie, &auth.0))
-        });
-        if let Some(auth) = stable_session(&mut previous_candidate, current) {
+        if let Some(auth) = cookies_for_host(&mut cdp, base_url)
+            .await?
+            .filter(|auth| previous_auth.is_none_or(|(cookie, _)| session_changed(cookie, &auth.0)))
+            && page_is_settled_on_splunk(&mut cdp).await
+        {
             eprintln!(
                 "{}",
                 if will_retry {
@@ -220,25 +220,6 @@ fn evaluation_exception(result: &Value) -> String {
 /// A loaded page path counts as signed in when it is not the sign-in page.
 fn is_finished_signin_path(path: &str) -> bool {
     !path.is_empty() && !path.contains("/account/login")
-}
-
-/// Returns the session once the same candidate is seen on two consecutive polls.
-/// Any poll with no candidate resets the streak.
-fn stable_session(
-    previous_candidate: &mut Option<(String, String)>,
-    current: Option<(String, String)>,
-) -> Option<(String, String)> {
-    match current {
-        Some(auth) if previous_candidate.as_ref() == Some(&auth) => Some(auth),
-        Some(auth) => {
-            *previous_candidate = Some(auth);
-            None
-        }
-        None => {
-            *previous_candidate = None;
-            None
-        }
-    }
 }
 
 /// Evaluate the browser-side search. If the page navigates during the search
@@ -758,8 +739,8 @@ pub async fn open_login_and_wait(
 mod tests {
     use super::{
         cookie_path_matches, is_finished_signin_path, is_navigation_interruption,
-        safe_auth_diagnostic, session_changed, splunk_export_url, stable_session,
-        validate_devtools_websocket, validate_splunk_url,
+        safe_auth_diagnostic, session_changed, splunk_export_url, validate_devtools_websocket,
+        validate_splunk_url,
     };
     use serde_json::json;
 
@@ -793,34 +774,6 @@ mod tests {
         ));
         assert!(!is_finished_signin_path("/en-GB/account/login"));
         assert!(!is_finished_signin_path(""));
-    }
-
-    fn pair(cookie: &str, csrf: &str) -> Option<(String, String)> {
-        Some((cookie.to_owned(), csrf.to_owned()))
-    }
-
-    #[test]
-    fn a_session_counts_only_after_two_matching_polls() {
-        let mut candidate = None;
-        assert_eq!(stable_session(&mut candidate, pair("a=1", "t")), None);
-        assert_eq!(
-            stable_session(&mut candidate, pair("a=1", "t")),
-            pair("a=1", "t")
-        );
-    }
-
-    #[test]
-    fn a_changing_or_missing_session_resets_the_streak() {
-        let mut candidate = None;
-        assert_eq!(stable_session(&mut candidate, pair("a=1", "t")), None);
-        // Redirect in progress: the session changes, so the streak restarts.
-        assert_eq!(stable_session(&mut candidate, pair("a=2", "t")), None);
-        assert_eq!(stable_session(&mut candidate, None), None);
-        assert_eq!(stable_session(&mut candidate, pair("a=2", "t")), None);
-        assert_eq!(
-            stable_session(&mut candidate, pair("a=2", "t")),
-            pair("a=2", "t")
-        );
     }
 
     #[test]
