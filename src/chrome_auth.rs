@@ -9,6 +9,10 @@ use url::Url;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const COOKIE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+// A browser-side export runs the whole search synchronously inside
+// Runtime.evaluate, so it needs far longer than a normal CDP call.
+const SEARCH_EVALUATE_TIMEOUT: Duration = Duration::from_secs(300);
 struct CdpConnection {
     websocket: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -28,6 +32,16 @@ impl CdpConnection {
     }
 
     async fn command(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.command_with_timeout(method, params, COMMAND_TIMEOUT)
+            .await
+    }
+
+    async fn command_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({"id": id, "method": method, "params": params});
@@ -36,7 +50,7 @@ impl CdpConnection {
             .await
             .map_err(|e| SplunkError::Config(format!("Chrome DevTools request failed: {e}")))?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -109,23 +123,19 @@ pub async fn open_login_and_wait(
     let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
     let mut previous_candidate: Option<(String, String)> = None;
     loop {
-        if let Some(auth) = cookies_for_host(&mut cdp, base_url).await?
-            && previous_auth.is_none_or(|(cookie, _)| session_changed(cookie, &auth.0))
-        {
-            if previous_candidate.as_ref() == Some(&auth) {
-                eprintln!(
-                    "{}",
-                    if will_retry {
-                        "Splunk sign-in detected; retrying the request once."
-                    } else {
-                        "Splunk sign-in detected; continuing."
-                    }
-                );
-                return Ok(auth);
-            }
-            previous_candidate = Some(auth);
-        } else {
-            previous_candidate = None;
+        let current = cookies_for_host(&mut cdp, base_url).await?.filter(|auth| {
+            previous_auth.is_none_or(|(cookie, _)| session_changed(cookie, &auth.0))
+        });
+        if let Some(auth) = stable_session(&mut previous_candidate, current) {
+            eprintln!(
+                "{}",
+                if will_retry {
+                    "Splunk sign-in detected; retrying the request once."
+                } else {
+                    "Splunk sign-in detected; continuing."
+                }
+            );
+            return Ok(auth);
         }
 
         if tokio::time::Instant::now() >= deadline {
@@ -135,6 +145,141 @@ pub async fn open_login_and_wait(
         }
         tokio::time::sleep(COOKIE_POLL_INTERVAL).await;
     }
+}
+
+/// Wait until the dedicated window has finished signing in before a search runs.
+/// Splunk rotates its session cookie values on each request, so the cookie
+/// itself is not compared across polls. Instead, "finished" means a session
+/// cookie exists and the page has loaded away from the sign-in page.
+async fn wait_for_signed_in_session(
+    cdp: &mut CdpConnection,
+    base_url: &str,
+) -> Result<(String, String)> {
+    let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+    let mut announced = false;
+    loop {
+        if let Some(auth) = cookies_for_host(cdp, base_url).await?
+            && page_is_settled_on_splunk(cdp).await
+        {
+            return Ok(auth);
+        }
+        if !announced {
+            eprintln!("Waiting for Splunk sign-in in the CLI Chrome window to finish...");
+            announced = true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(SplunkError::Config(
+                "timed out waiting for Splunk sign-in in the CLI Chrome window".into(),
+            ));
+        }
+        tokio::time::sleep(COOKIE_POLL_INTERVAL).await;
+    }
+}
+
+/// True when the page has finished loading and is not on the sign-in page.
+/// A navigation in progress counts as not settled, not as an error.
+async fn page_is_settled_on_splunk(cdp: &mut CdpConnection) -> bool {
+    let result = cdp
+        .command(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.readyState === 'complete' ? location.pathname : ''",
+                "returnByValue": true
+            }),
+        )
+        .await;
+    match result {
+        Ok(result) => result
+            .get("result")
+            .and_then(|remote| remote.get("value"))
+            .and_then(Value::as_str)
+            .is_some_and(is_finished_signin_path),
+        Err(_) => false,
+    }
+}
+
+/// Describe a thrown exception from Runtime.evaluate, truncated, for the error message.
+fn evaluation_exception(result: &Value) -> String {
+    let description = result
+        .get("exceptionDetails")
+        .and_then(|details| details.get("exception"))
+        .and_then(|exception| exception.get("description"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            result
+                .get("exceptionDetails")
+                .and_then(|details| details.get("text"))
+                .and_then(Value::as_str)
+        });
+    match description {
+        Some(text) => format!(": {}", text.chars().take(200).collect::<String>()),
+        None => String::new(),
+    }
+}
+
+/// A loaded page path counts as signed in when it is not the sign-in page.
+fn is_finished_signin_path(path: &str) -> bool {
+    !path.is_empty() && !path.contains("/account/login")
+}
+
+/// Returns the session once the same candidate is seen on two consecutive polls.
+/// Any poll with no candidate resets the streak.
+fn stable_session(
+    previous_candidate: &mut Option<(String, String)>,
+    current: Option<(String, String)>,
+) -> Option<(String, String)> {
+    match current {
+        Some(auth) if previous_candidate.as_ref() == Some(&auth) => Some(auth),
+        Some(auth) => {
+            *previous_candidate = Some(auth);
+            None
+        }
+        None => {
+            *previous_candidate = None;
+            None
+        }
+    }
+}
+
+/// Evaluate the browser-side search. If the page navigates during the search
+/// (for example a sign-in redirect), re-attach to the Splunk page and retry once.
+async fn evaluate_search(
+    cdp: &mut CdpConnection,
+    user_data_dir: &std::path::Path,
+    base_url: &str,
+    expression: &str,
+) -> Result<Value> {
+    let params = json!({"expression": expression, "awaitPromise": true, "returnByValue": true});
+    let first = cdp
+        .command_with_timeout("Runtime.evaluate", params.clone(), SEARCH_EVALUATE_TIMEOUT)
+        .await;
+    let retry = match &first {
+        Err(SplunkError::Config(message)) => is_navigation_interruption(message),
+        Ok(result) => is_transient_fetch_failure(result),
+        Err(_) => false,
+    };
+    if !retry {
+        return first;
+    }
+    *cdp = connect_to_splunk_page(user_data_dir, base_url).await?;
+    cdp.command("Network.enable", json!({})).await?;
+    wait_for_signed_in_session(cdp, base_url).await?;
+    cdp.command_with_timeout("Runtime.evaluate", params, SEARCH_EVALUATE_TIMEOUT)
+        .await
+}
+
+fn is_navigation_interruption(message: &str) -> bool {
+    message.contains("navigated or closed") || message.contains("location shut down")
+}
+
+/// The in-page export fetch can reject with "Failed to fetch" while the window
+/// is settling. Such a result carries no search response and is worth one retry.
+fn is_transient_fetch_failure(result: &Value) -> bool {
+    result
+        .get("result")
+        .and_then(|remote| remote.get("value"))
+        .is_none()
+        && evaluation_exception(result).contains("Failed to fetch")
 }
 
 /// Run an export search inside the authenticated Chrome origin so Chrome
@@ -153,12 +298,7 @@ pub async fn run_oneshot_search(
     ensure_chrome_running(&user_data_dir, base_url).await?;
     let mut cdp = connect_to_splunk_page(&user_data_dir, base_url).await?;
     cdp.command("Network.enable", json!({})).await?;
-    let Some((_, form_key)) = cookies_for_host(&mut cdp, base_url).await? else {
-        return Err(SplunkError::SessionExpired {
-            message: "no signed-in Splunk session cookie is available in the dedicated browser"
-                .into(),
-        });
-    };
+    let (_, form_key) = wait_for_signed_in_session(&mut cdp, base_url).await?;
     let form = [
         ("search", search),
         ("output_mode", "json"),
@@ -187,20 +327,16 @@ pub async fn run_oneshot_search(
         serde_json::to_string(&url)?,
         serde_json::to_string(&body)?
     );
-    let result = cdp
-        .command(
-            "Runtime.evaluate",
-            json!({"expression": expression, "awaitPromise": true, "returnByValue": true}),
-        )
-        .await?;
+    let result = evaluate_search(&mut cdp, &user_data_dir, base_url, &expression).await?;
     let Some(value) = result
         .get("result")
         .and_then(|remote| remote.get("value"))
         .and_then(Value::as_str)
     else {
-        return Err(SplunkError::Config(
-            "Chrome did not return the Splunk search response".into(),
-        ));
+        return Err(SplunkError::Config(format!(
+            "Chrome did not return the Splunk search response{}",
+            evaluation_exception(&result)
+        )));
     };
     let response: Value = serde_json::from_str(value)
         .map_err(|_| SplunkError::Config("invalid response envelope from Chrome".into()))?;
@@ -621,9 +757,84 @@ pub async fn open_login_and_wait(
 #[cfg(test)]
 mod tests {
     use super::{
-        cookie_path_matches, safe_auth_diagnostic, session_changed, splunk_export_url,
+        cookie_path_matches, is_finished_signin_path, is_navigation_interruption,
+        safe_auth_diagnostic, session_changed, splunk_export_url, stable_session,
         validate_devtools_websocket, validate_splunk_url,
     };
+    use serde_json::json;
+
+    #[test]
+    fn only_a_valueless_failed_fetch_is_retried() {
+        let failed_fetch = json!({
+            "exceptionDetails": {"exception": {"description": "TypeError: Failed to fetch"}}
+        });
+        assert!(super::is_transient_fetch_failure(&failed_fetch));
+        let answered = json!({"result": {"value": "{\"status\":200}"}});
+        assert!(!super::is_transient_fetch_failure(&answered));
+        let other_error = json!({
+            "exceptionDetails": {"exception": {"description": "ReferenceError: x is not defined"}}
+        });
+        assert!(!super::is_transient_fetch_failure(&other_error));
+    }
+
+    #[test]
+    fn evaluation_exception_is_described_and_truncated() {
+        let long = "x".repeat(500);
+        let result = json!({"exceptionDetails": {"exception": {"description": long}}});
+        let described = super::evaluation_exception(&result);
+        assert_eq!(described.len(), 2 + 200);
+        assert_eq!(super::evaluation_exception(&json!({})), "");
+    }
+
+    #[test]
+    fn signin_is_finished_only_away_from_the_login_page() {
+        assert!(is_finished_signin_path(
+            "/en-GB/app/launcher/splunk_home_page"
+        ));
+        assert!(!is_finished_signin_path("/en-GB/account/login"));
+        assert!(!is_finished_signin_path(""));
+    }
+
+    fn pair(cookie: &str, csrf: &str) -> Option<(String, String)> {
+        Some((cookie.to_owned(), csrf.to_owned()))
+    }
+
+    #[test]
+    fn a_session_counts_only_after_two_matching_polls() {
+        let mut candidate = None;
+        assert_eq!(stable_session(&mut candidate, pair("a=1", "t")), None);
+        assert_eq!(
+            stable_session(&mut candidate, pair("a=1", "t")),
+            pair("a=1", "t")
+        );
+    }
+
+    #[test]
+    fn a_changing_or_missing_session_resets_the_streak() {
+        let mut candidate = None;
+        assert_eq!(stable_session(&mut candidate, pair("a=1", "t")), None);
+        // Redirect in progress: the session changes, so the streak restarts.
+        assert_eq!(stable_session(&mut candidate, pair("a=2", "t")), None);
+        assert_eq!(stable_session(&mut candidate, None), None);
+        assert_eq!(stable_session(&mut candidate, pair("a=2", "t")), None);
+        assert_eq!(
+            stable_session(&mut candidate, pair("a=2", "t")),
+            pair("a=2", "t")
+        );
+    }
+
+    #[test]
+    fn navigation_interruptions_are_recognised_and_other_errors_are_not() {
+        assert!(is_navigation_interruption(
+            "Chrome DevTools rejected Runtime.evaluate: Inspected target navigated or closed"
+        ));
+        assert!(is_navigation_interruption(
+            "Chrome DevTools rejected Runtime.evaluate: Interaction cancelled because the location shut down"
+        ));
+        assert!(!is_navigation_interruption(
+            "timed out waiting for Chrome DevTools response"
+        ));
+    }
 
     #[test]
     fn detects_a_new_splunk_session_cookie_without_logging_values() {
