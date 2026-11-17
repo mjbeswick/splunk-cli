@@ -152,21 +152,11 @@ impl SplunkClient {
 
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            let message = extract_splunk_message(&body).unwrap_or(body);
-            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                if is_chrome_session_auth(&self.chrome_profile) {
-                    return Err(SplunkError::SessionExpired {
-                        message: format!("request returned HTTP {}", status.as_u16()),
-                    });
-                }
-                return Err(SplunkError::AuthFailed {
-                    status: status.as_u16(),
-                });
-            }
-            return Err(SplunkError::RequestFailed {
-                status: status.as_u16(),
-                message,
-            });
+            return Err(classify_error_response(
+                status,
+                &body,
+                is_chrome_session_auth(&self.chrome_profile),
+            ));
         }
 
         Ok(resp)
@@ -217,8 +207,8 @@ impl SplunkClient {
                 let raw = resp.text().await?;
                 parse_export_results(&raw)
             }
-            Err(error) if should_fall_back_to_browser(&error) => {
-                self.log("plain export returned 405; retrying through the Chrome window session");
+            Err(error) if is_bearer_rejection(&error) && self.uses_bearer_token() => {
+                self.log("bearer search rejected; retrying once through the Chrome window session");
                 let raw = self
                     .browser_search(
                         BROWSER_FALLBACK_PROFILE,
@@ -232,6 +222,16 @@ impl SplunkClient {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Only bearer-token profiles fall back to the browser. Cookie profiles
+    /// already authenticate through the browser session.
+    fn uses_bearer_token(&self) -> bool {
+        self.auth
+            .read()
+            .expect("auth lock poisoned")
+            .token
+            .is_some()
     }
 
     /// Run the export inside the signed-in Chrome window. If the session has
@@ -594,10 +594,37 @@ fn parse_export_results(raw: &str) -> Result<SplunkResults> {
 /// Chrome profile used when a plain search is retried through the browser session.
 const BROWSER_FALLBACK_PROFILE: &str = "Default";
 
-/// A plain search that gets 405 from the browser-proxied export route can be
-/// retried through the signed-in Chrome window, which has the session cookie.
-fn should_fall_back_to_browser(error: &SplunkError) -> bool {
-    matches!(error, SplunkError::RequestFailed { status: 405, .. })
+/// Map a non-success Splunk response to a user-facing error. Raw non-JSON bodies
+/// (for example HTML gateway pages) are never echoed; only Splunk's message text is.
+fn classify_error_response(status: StatusCode, body: &str, chrome_session: bool) -> SplunkError {
+    let message = extract_splunk_message(body)
+        .unwrap_or_else(|| format!("non-JSON response body ({} bytes)", body.len()));
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN if chrome_session => {
+            SplunkError::SessionExpired {
+                message: format!("request returned HTTP {}", status.as_u16()),
+            }
+        }
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => SplunkError::AuthFailed {
+            status: status.as_u16(),
+        },
+        StatusCode::METHOD_NOT_ALLOWED if !chrome_session => SplunkError::AuthMethodRejected {
+            status: status.as_u16(),
+            message,
+        },
+        _ => SplunkError::RequestFailed {
+            status: status.as_u16(),
+            message,
+        },
+    }
+}
+
+/// True when a bearer-token request was refused, so a browser-session retry may help.
+fn is_bearer_rejection(err: &SplunkError) -> bool {
+    matches!(
+        err,
+        SplunkError::AuthFailed { .. } | SplunkError::AuthMethodRejected { .. }
+    )
 }
 
 fn is_login_redirect(url: &reqwest::Url) -> bool {
@@ -656,24 +683,64 @@ impl AclDefault for Option<Acl> {
 #[cfg(test)]
 mod auth_tests {
     use super::{
-        is_chrome_session_auth, is_login_redirect, is_safe_retry, parse_export_results,
-        should_fall_back_to_browser,
+        classify_error_response, is_bearer_rejection, is_chrome_session_auth, is_login_redirect,
+        is_safe_retry, parse_export_results,
     };
     use crate::error::SplunkError;
+    use reqwest::StatusCode;
 
     #[test]
-    fn only_a_405_from_the_plain_export_falls_back_to_the_browser() {
-        assert!(should_fall_back_to_browser(&SplunkError::RequestFailed {
+    fn bearer_405_is_classified_separately_and_never_echoes_html() {
+        let html = "<!doctype html><html><title>405 Method Not Allowed</title></html>";
+        match classify_error_response(StatusCode::METHOD_NOT_ALLOWED, html, false) {
+            SplunkError::AuthMethodRejected { status, message } => {
+                assert_eq!(status, 405);
+                assert!(!message.contains("<html"));
+                assert!(message.contains("non-JSON response body"));
+            }
+            other => panic!("expected AuthMethodRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chrome_session_405_stays_a_request_failure() {
+        assert!(matches!(
+            classify_error_response(StatusCode::METHOD_NOT_ALLOWED, "", true),
+            SplunkError::RequestFailed { status: 405, .. }
+        ));
+    }
+
+    #[test]
+    fn only_bearer_rejections_trigger_the_browser_retry() {
+        assert!(is_bearer_rejection(&SplunkError::AuthFailed {
+            status: 401
+        }));
+        assert!(is_bearer_rejection(&SplunkError::AuthMethodRejected {
             status: 405,
             message: String::new(),
         }));
-        assert!(!should_fall_back_to_browser(&SplunkError::RequestFailed {
+        assert!(!is_bearer_rejection(&SplunkError::RequestFailed {
             status: 500,
             message: String::new(),
         }));
-        assert!(!should_fall_back_to_browser(&SplunkError::AuthFailed {
-            status: 401,
+        assert!(!is_bearer_rejection(&SplunkError::SessionExpired {
+            message: String::new(),
         }));
+    }
+
+    #[test]
+    fn cookie_profiles_do_not_use_the_browser_retry() {
+        let client = super::SplunkClient::new(
+            crate::config::ResolvedAuth {
+                base_url: "https://splunk.example".into(),
+                token: None,
+                cookie: Some("name=value".into()),
+                form_key: Some("key".into()),
+            },
+            false,
+        )
+        .expect("client builds");
+        assert!(!client.uses_bearer_token());
     }
 
     #[test]
