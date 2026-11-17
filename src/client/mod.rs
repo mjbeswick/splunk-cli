@@ -193,63 +193,95 @@ impl SplunkClient {
         let search = normalize_query(query);
 
         if self.chrome_auth {
-            let auth = self.auth.read().expect("auth lock poisoned").clone();
-            let profile = self.chrome_profile.as_deref().expect("Chrome profile set");
-            let raw = match crate::chrome_auth::run_oneshot_search(
-                &auth.base_url,
-                profile,
-                &search,
-                earliest_time,
-                latest_time,
-                max_results,
-            )
-            .await
-            {
-                Err(SplunkError::SessionExpired { .. }) => {
-                    let previous_cookie = auth.cookie.as_deref().unwrap_or_default();
-                    let previous_form_key = auth.form_key.as_deref().unwrap_or_default();
-                    let (cookie, form_key) = crate::chrome_auth::open_login_and_wait(
-                        &auth.base_url,
-                        profile,
-                        Some((previous_cookie, previous_form_key)),
-                        true,
-                    )
-                    .await?;
-                    {
-                        let mut current = self.auth.write().expect("auth lock poisoned");
-                        current.cookie = Some(cookie);
-                        current.form_key = Some(form_key);
-                    }
-                    crate::chrome_auth::run_oneshot_search(
-                        &auth.base_url,
-                        profile,
-                        &search,
-                        earliest_time,
-                        latest_time,
-                        max_results,
-                    )
-                    .await?
-                }
-                result => result?,
-            };
+            let profile = self.chrome_profile.clone().expect("Chrome profile set");
+            let raw = self
+                .browser_search(&profile, &search, earliest_time, latest_time, max_results)
+                .await?;
             return parse_export_results(&raw);
         }
 
-        let resp = self
+        let posted = self
             .post(
                 "/services/search/jobs/export",
                 &[
-                    ("search", search),
+                    ("search", search.clone()),
                     ("output_mode", "json".to_string()),
                     ("earliest_time", earliest_time.to_string()),
                     ("latest_time", latest_time.to_string()),
                     ("count", max_results.to_string()),
                 ],
             )
-            .await?;
+            .await;
+        match posted {
+            Ok(resp) => {
+                let raw = resp.text().await?;
+                parse_export_results(&raw)
+            }
+            Err(error) if should_fall_back_to_browser(&error) => {
+                self.log("plain export returned 405; retrying through the Chrome window session");
+                let raw = self
+                    .browser_search(
+                        BROWSER_FALLBACK_PROFILE,
+                        &search,
+                        earliest_time,
+                        latest_time,
+                        max_results,
+                    )
+                    .await?;
+                parse_export_results(&raw)
+            }
+            Err(error) => Err(error),
+        }
+    }
 
-        let raw = resp.text().await?;
-        parse_export_results(&raw)
+    /// Run the export inside the signed-in Chrome window. If the session has
+    /// expired, sign-in is awaited once and the search is retried.
+    async fn browser_search(
+        &self,
+        profile: &str,
+        search: &str,
+        earliest_time: &str,
+        latest_time: &str,
+        max_results: i64,
+    ) -> Result<String> {
+        let auth = self.auth.read().expect("auth lock poisoned").clone();
+        match crate::chrome_auth::run_oneshot_search(
+            &auth.base_url,
+            profile,
+            search,
+            earliest_time,
+            latest_time,
+            max_results,
+        )
+        .await
+        {
+            Err(SplunkError::SessionExpired { .. }) => {
+                let previous_cookie = auth.cookie.as_deref().unwrap_or_default();
+                let previous_form_key = auth.form_key.as_deref().unwrap_or_default();
+                let (cookie, form_key) = crate::chrome_auth::open_login_and_wait(
+                    &auth.base_url,
+                    profile,
+                    Some((previous_cookie, previous_form_key)),
+                    true,
+                )
+                .await?;
+                {
+                    let mut current = self.auth.write().expect("auth lock poisoned");
+                    current.cookie = Some(cookie);
+                    current.form_key = Some(form_key);
+                }
+                crate::chrome_auth::run_oneshot_search(
+                    &auth.base_url,
+                    profile,
+                    search,
+                    earliest_time,
+                    latest_time,
+                    max_results,
+                )
+                .await
+            }
+            result => result,
+        }
     }
 
     pub async fn async_search(
@@ -559,6 +591,15 @@ fn parse_export_results(raw: &str) -> Result<SplunkResults> {
     })
 }
 
+/// Chrome profile used when a plain search is retried through the browser session.
+const BROWSER_FALLBACK_PROFILE: &str = "Default";
+
+/// A plain search that gets 405 from the browser-proxied export route can be
+/// retried through the signed-in Chrome window, which has the session cookie.
+fn should_fall_back_to_browser(error: &SplunkError) -> bool {
+    matches!(error, SplunkError::RequestFailed { status: 405, .. })
+}
+
 fn is_login_redirect(url: &reqwest::Url) -> bool {
     url.path().ends_with("/account/login")
         || url.query().is_some_and(|q| q.contains("session_expired=1"))
@@ -614,7 +655,26 @@ impl AclDefault for Option<Acl> {
 
 #[cfg(test)]
 mod auth_tests {
-    use super::{is_chrome_session_auth, is_login_redirect, is_safe_retry, parse_export_results};
+    use super::{
+        is_chrome_session_auth, is_login_redirect, is_safe_retry, parse_export_results,
+        should_fall_back_to_browser,
+    };
+    use crate::error::SplunkError;
+
+    #[test]
+    fn only_a_405_from_the_plain_export_falls_back_to_the_browser() {
+        assert!(should_fall_back_to_browser(&SplunkError::RequestFailed {
+            status: 405,
+            message: String::new(),
+        }));
+        assert!(!should_fall_back_to_browser(&SplunkError::RequestFailed {
+            status: 500,
+            message: String::new(),
+        }));
+        assert!(!should_fall_back_to_browser(&SplunkError::AuthFailed {
+            status: 401,
+        }));
+    }
 
     #[test]
     fn recognizes_splunk_login_redirects() {
