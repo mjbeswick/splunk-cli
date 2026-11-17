@@ -112,12 +112,12 @@ fn discover_under(root: &Path, depth: usize, visited: &mut HashSet<PathBuf>, out
     }
     let file = root.join("SKILL.md");
     if let Ok(meta) = fs::symlink_metadata(&file) {
-        if meta.file_type().is_file() && meta.len() <= 256 * 1024 {
-            if let Ok(text) = fs::read_to_string(&file) {
-                if let Some(skill) = parse(&text, Some(file), false) {
-                    out.push(skill);
-                }
-            }
+        if meta.file_type().is_file()
+            && meta.len() <= 256 * 1024
+            && let Ok(text) = fs::read_to_string(&file)
+            && let Some(skill) = parse(&text, Some(file), false)
+        {
+            out.push(skill);
         }
         return;
     }

@@ -33,7 +33,7 @@ async fn main() {
 async fn run(cli: Cli, format: Format) -> error::Result<()> {
     // Completions and config don't need a live Splunk client / auth.
     match &cli.command {
-        Commands::Skills(command) => return run_skills(&command, format),
+        Commands::Skills(command) => return run_skills(command, format),
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             let name = cmd.get_name().to_string();
