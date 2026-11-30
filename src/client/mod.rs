@@ -739,7 +739,11 @@ mod async_search_tests {
             .unwrap_err();
 
         assert!(matches!(error, SplunkError::AuthFailed { .. }), "{error:?}");
-        assert_eq!(job_posts(&server), 0, "job POST must not be sent without a valid session");
+        assert_eq!(
+            job_posts(&server),
+            0,
+            "job POST must not be sent without a valid session"
+        );
     }
 
     #[tokio::test]
@@ -913,7 +917,11 @@ mod auth_tests {
     fn export_stats_returns_only_the_final_row_not_preview_partials() {
         let raw = include_str!("fixtures/export_stats_count.ndjson");
         let results = parse_export_results(raw).unwrap();
-        assert_eq!(results.results.len(), 1, "preview rows must not be returned");
+        assert_eq!(
+            results.results.len(),
+            1,
+            "preview rows must not be returned"
+        );
         assert_eq!(results.results[0]["count"], serde_json::json!("15"));
         assert!(!results.preview);
     }

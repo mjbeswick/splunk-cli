@@ -66,7 +66,10 @@ impl TestServer {
                 let mut body = vec![0u8; content_length];
                 let _ = reader.read_exact(&mut body);
 
-                recorded.lock().expect("record lock").push(format!("{method} {path}"));
+                recorded
+                    .lock()
+                    .expect("record lock")
+                    .push(format!("{method} {path}"));
                 let (status, body) = routes
                     .iter()
                     .find(|r| r.method == method && path.contains(r.path))
