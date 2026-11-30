@@ -120,12 +120,13 @@ pub async fn open_login_and_wait(
         "A dedicated Chrome window is open for Splunk sign-in. The CLI will continue automatically after sign-in."
     );
 
+    let origin = splunk_origin(base_url)?;
     let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
     loop {
         if let Some(auth) = cookies_for_host(&mut cdp, base_url)
             .await?
             .filter(|auth| previous_auth.is_none_or(|(cookie, _)| session_changed(cookie, &auth.0)))
-            && page_is_settled_on_splunk(&mut cdp).await
+            && page_is_settled_on_splunk(&mut cdp, &origin).await
         {
             eprintln!(
                 "{}",
@@ -155,13 +156,25 @@ async fn wait_for_signed_in_session(
     cdp: &mut CdpConnection,
     base_url: &str,
 ) -> Result<(String, String)> {
+    let origin = splunk_origin(base_url)?;
     let deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
     let mut announced = false;
+    let mut recovered = false;
     loop {
         if let Some(auth) = cookies_for_host(cdp, base_url).await?
-            && page_is_settled_on_splunk(cdp).await
+            && page_is_settled_on_splunk(cdp, &origin).await
         {
             return Ok(auth);
+        }
+        // An opaque or error document can never become usable on its own, so
+        // send the window back to Splunk once rather than waiting out the timeout.
+        if !recovered
+            && let Some(state) = page_state(cdp).await
+            && needs_recovery_navigation(&state, &origin)
+        {
+            recovered = true;
+            cdp.command("Page.navigate", json!({"url": base_url}))
+                .await?;
         }
         if !announced {
             eprintln!("Waiting for Splunk sign-in in the CLI Chrome window to finish...");
@@ -176,26 +189,39 @@ async fn wait_for_signed_in_session(
     }
 }
 
-/// True when the page has finished loading and is not on the sign-in page.
-/// A navigation in progress counts as not settled, not as an error.
-async fn page_is_settled_on_splunk(cdp: &mut CdpConnection) -> bool {
+/// Probe the current document. Reports its origin, load state, and whether
+/// Chrome allows reading cookies. Reading `document.cookie` is the same access
+/// the search needs, so a denial here means the search would fail too.
+const PAGE_STATE_EXPRESSION: &str = "(() => { let cookieAccess = true; try { void document.cookie; } catch (_) { cookieAccess = false; } return JSON.stringify({ origin: location.origin, path: location.pathname, ready: document.readyState, cookieAccess }); })()";
+
+/// The probe's JSON state, or `None` when the page cannot be evaluated.
+async fn page_state(cdp: &mut CdpConnection) -> Option<Value> {
     let result = cdp
         .command(
             "Runtime.evaluate",
-            json!({
-                "expression": "document.readyState === 'complete' ? location.pathname : ''",
-                "returnByValue": true
-            }),
+            json!({"expression": PAGE_STATE_EXPRESSION, "returnByValue": true}),
         )
-        .await;
-    match result {
-        Ok(result) => result
-            .get("result")
-            .and_then(|remote| remote.get("value"))
+        .await
+        .ok()?;
+    let raw = result
+        .get("result")
+        .and_then(|remote| remote.get("value"))
+        .and_then(Value::as_str)?;
+    serde_json::from_str(raw).ok()
+}
+
+/// True when the page is usable on the Splunk origin and is not on the sign-in
+/// page. A navigation in progress, an opaque page, or an error page counts as
+/// not settled, not as an error.
+async fn page_is_settled_on_splunk(cdp: &mut CdpConnection, origin: &str) -> bool {
+    let Some(state) = page_state(cdp).await else {
+        return false;
+    };
+    page_is_usable(&state, origin)
+        && state
+            .get("path")
             .and_then(Value::as_str)
-            .is_some_and(is_finished_signin_path),
-        Err(_) => false,
-    }
+            .is_some_and(is_finished_signin_path)
 }
 
 /// Describe a thrown exception from Runtime.evaluate, truncated, for the error message.
@@ -236,7 +262,7 @@ async fn evaluate_search(
         .await;
     let retry = match &first {
         Err(SplunkError::Config(message)) => is_navigation_interruption(message),
-        Ok(result) => is_transient_fetch_failure(result),
+        Ok(result) => is_transient_page_failure(result),
         Err(_) => false,
     };
     if !retry {
@@ -253,14 +279,66 @@ fn is_navigation_interruption(message: &str) -> bool {
     message.contains("navigated or closed") || message.contains("location shut down")
 }
 
-/// The in-page export fetch can reject with "Failed to fetch" while the window
-/// is settling. Such a result carries no search response and is worth one retry.
-fn is_transient_fetch_failure(result: &Value) -> bool {
+/// A page can fail while the window is settling: the in-page export fetch
+/// rejects with "Failed to fetch", or the document is opaque (a blank or error
+/// page, or a navigation in flight) and Chrome denies `document.cookie`. Such a
+/// result carries no search response and is worth one retry after re-attaching.
+fn is_transient_page_failure(result: &Value) -> bool {
     result
         .get("result")
         .and_then(|remote| remote.get("value"))
         .is_none()
-        && evaluation_exception(result).contains("Failed to fetch")
+        && {
+            let description = evaluation_exception(result);
+            description.contains("Failed to fetch")
+                || description.contains("Access is denied for this document")
+        }
+}
+
+/// The origin (scheme, host, port) of the configured Splunk base URL.
+fn splunk_origin(base_url: &str) -> Result<String> {
+    Url::parse(base_url)
+        .map(|url| url.origin().ascii_serialization())
+        .map_err(|_| SplunkError::Config("invalid configured Splunk base URL".into()))
+}
+
+/// Pick the first DevTools page whose origin is exactly the Splunk origin.
+/// Matching on host alone would also select `http`, other-port, and blank or
+/// error pages whose documents cannot read cookies.
+fn select_splunk_target(targets: &[Value], origin: &str) -> Option<String> {
+    targets
+        .iter()
+        .find(|target| {
+            target.get("type").and_then(Value::as_str) == Some("page")
+                && target
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .and_then(|url| Url::parse(url).ok())
+                    .is_some_and(|url| url.origin().ascii_serialization() == origin)
+        })
+        .and_then(|target| target.get("id").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+/// Document state reported by the page probe. The page is usable when it has
+/// finished loading on the Splunk origin and Chrome lets us read its cookies.
+fn page_is_usable(state: &Value, origin: &str) -> bool {
+    state.get("origin").and_then(Value::as_str) == Some(origin)
+        && state.get("ready").and_then(Value::as_str) == Some("complete")
+        && state.get("cookieAccess").and_then(Value::as_bool) == Some(true)
+}
+
+/// A loaded document that denies cookie access is an opaque or error page that
+/// will not recover by itself, so it is navigated back once. A page on another
+/// origin is left alone: it may be a live identity-provider sign-in.
+fn needs_recovery_navigation(state: &Value, origin: &str) -> bool {
+    let loaded = state.get("ready").and_then(Value::as_str) == Some("complete");
+    let cookies_denied = state.get("cookieAccess").and_then(Value::as_bool) == Some(false);
+    let page_origin = state
+        .get("origin")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    loaded && cookies_denied && (page_origin == "null" || page_origin == origin)
 }
 
 /// Run an export search inside the authenticated Chrome origin so Chrome
@@ -530,25 +608,9 @@ async fn connect_to_splunk_page(
     let mut browser = CdpConnection::connect(browser_ws).await?;
     browser.command("Browser.getVersion", json!({})).await?;
     let mut targets = local_devtools_targets(port).await?;
-    let host = Url::parse(base_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_default();
-    let existing = targets.iter().find(|target| {
-        target.get("type").and_then(Value::as_str) == Some("page")
-            && target
-                .get("url")
-                .and_then(Value::as_str)
-                .and_then(|url| Url::parse(url).ok())
-                .and_then(|url| url.host_str().map(str::to_owned))
-                .is_some_and(|target_host| target_host == host)
-    });
-    let target_id = if let Some(target) = existing {
-        target
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| SplunkError::Config("Chrome page target has no ID".into()))?
-            .to_owned()
+    let origin = splunk_origin(base_url)?;
+    let target_id = if let Some(existing) = select_splunk_target(&targets, &origin) {
+        existing
     } else {
         let target = browser
             .command(
@@ -582,8 +644,8 @@ async fn connect_to_splunk_page(
         .unwrap_or_default();
     if Url::parse(current_url)
         .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .is_none_or(|target_host| target_host != host)
+        .map(|url| url.origin().ascii_serialization())
+        .is_none_or(|current| current != origin)
     {
         page.command("Page.navigate", json!({"url": base_url}))
             .await?;
@@ -749,13 +811,78 @@ mod tests {
         let failed_fetch = json!({
             "exceptionDetails": {"exception": {"description": "TypeError: Failed to fetch"}}
         });
-        assert!(super::is_transient_fetch_failure(&failed_fetch));
+        assert!(super::is_transient_page_failure(&failed_fetch));
         let answered = json!({"result": {"value": "{\"status\":200}"}});
-        assert!(!super::is_transient_fetch_failure(&answered));
+        assert!(!super::is_transient_page_failure(&answered));
         let other_error = json!({
             "exceptionDetails": {"exception": {"description": "ReferenceError: x is not defined"}}
         });
-        assert!(!super::is_transient_fetch_failure(&other_error));
+        assert!(!super::is_transient_page_failure(&other_error));
+    }
+
+    #[test]
+    fn an_opaque_document_cookie_denial_is_a_transient_page_failure() {
+        let denied = json!({
+            "exceptionDetails": {"exception": {"description": "SecurityError: Failed to read the 'cookie' property from 'Document': Access is denied for this document."}}
+        });
+        assert!(super::is_transient_page_failure(&denied));
+        let answered = json!({"result": {"value": "{\"status\":200}"}});
+        assert!(!super::is_transient_page_failure(&answered));
+    }
+
+    #[test]
+    fn target_selection_requires_the_splunk_origin_and_a_page() {
+        let origin = "https://splunk.example";
+        let targets = vec![
+            json!({"id": "blank", "type": "page", "url": "about:blank"}),
+            json!({"id": "error", "type": "page", "url": "chrome-error://chromewebdata/"}),
+            json!({"id": "other-port", "type": "page", "url": "https://splunk.example:8443/en-GB/"}),
+            json!({"id": "plain-http", "type": "page", "url": "http://splunk.example/en-GB/"}),
+            json!({"id": "worker", "type": "service_worker", "url": "https://splunk.example/sw.js"}),
+        ];
+        assert_eq!(super::select_splunk_target(&targets, origin), None);
+
+        let mut with_splunk = targets.clone();
+        with_splunk.push(
+            json!({"id": "splunk", "type": "page", "url": "https://splunk.example/en-GB/app/x"}),
+        );
+        assert_eq!(
+            super::select_splunk_target(&with_splunk, origin).as_deref(),
+            Some("splunk")
+        );
+    }
+
+    #[test]
+    fn a_page_is_usable_only_when_loaded_on_the_splunk_origin_with_cookie_access() {
+        let origin = "https://splunk.example";
+        let usable = json!({"origin": origin, "path": "/en-GB/app/x", "ready": "complete", "cookieAccess": true});
+        assert!(super::page_is_usable(&usable, origin));
+        let denied =
+            json!({"origin": origin, "path": "/x", "ready": "complete", "cookieAccess": false});
+        assert!(!super::page_is_usable(&denied, origin));
+        let opaque =
+            json!({"origin": "null", "path": "/x", "ready": "complete", "cookieAccess": true});
+        assert!(!super::page_is_usable(&opaque, origin));
+        let loading =
+            json!({"origin": origin, "path": "/x", "ready": "loading", "cookieAccess": true});
+        assert!(!super::page_is_usable(&loading, origin));
+    }
+
+    #[test]
+    fn only_a_loaded_page_that_denies_cookie_access_is_navigated_back() {
+        let origin = "https://splunk.example";
+        let denied =
+            json!({"origin": "null", "path": "/", "ready": "complete", "cookieAccess": false});
+        assert!(super::needs_recovery_navigation(&denied, origin));
+        let still_loading =
+            json!({"origin": "null", "path": "/", "ready": "loading", "cookieAccess": false});
+        assert!(!super::needs_recovery_navigation(&still_loading, origin));
+        // A sign-in page on another host must not be navigated away from.
+        let identity_provider = json!({"origin": "https://sso.example", "path": "/login", "ready": "complete", "cookieAccess": true});
+        assert!(!super::needs_recovery_navigation(
+            &identity_provider,
+            origin
+        ));
     }
 
     #[test]
