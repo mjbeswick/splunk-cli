@@ -1,4 +1,6 @@
 mod dashboard_xml;
+#[cfg(test)]
+mod test_server;
 
 use crate::config::ResolvedAuth;
 use crate::error::{Result, SplunkError};
@@ -293,6 +295,15 @@ impl SplunkClient {
     ) -> Result<SplunkResults> {
         self.log(&format!("async search: {query}"));
         let search = normalize_query(query);
+
+        // Job creation is a POST that is never replayed. Check the session with a
+        // read first, so an expired session is renewed where the read can be
+        // retried safely, and the job POST is sent once with a valid session.
+        self.get(
+            "/services/authentication/current-context",
+            &[("output_mode", "json".to_string())],
+        )
+        .await?;
 
         let create_resp = self
             .post(
@@ -682,6 +693,97 @@ impl AclDefault for Option<Acl> {
             owner: String::new(),
             app: String::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod async_search_tests {
+    use super::SplunkClient;
+    use crate::client::test_server::{TestServer, route};
+    use crate::config::ResolvedAuth;
+    use crate::error::SplunkError;
+
+    const JOBS: &str = "/services/search/jobs";
+
+    fn client_for(server: &TestServer) -> SplunkClient {
+        SplunkClient::new(
+            ResolvedAuth {
+                base_url: server.base_url.clone(),
+                token: Some("test-token".into()),
+                cookie: None,
+                form_key: None,
+            },
+            false,
+        )
+        .expect("client builds")
+    }
+
+    fn job_posts(server: &TestServer) -> usize {
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.starts_with("POST ") && request.ends_with(JOBS))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn async_search_checks_the_session_before_creating_a_job() {
+        let server = TestServer::start(vec![
+            route("GET", "/services/authentication/current-context", 401, "{}"),
+            route("POST", JOBS, 201, r#"{"sid":"1"}"#),
+        ]);
+
+        let error = client_for(&server)
+            .async_search("index=_internal | stats count", "-5m", "now", 10)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, SplunkError::AuthFailed { .. }), "{error:?}");
+        assert_eq!(job_posts(&server), 0, "job POST must not be sent without a valid session");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_job_post_is_sent_once_and_never_replayed() {
+        let server = TestServer::start(vec![
+            route("GET", "/services/authentication/current-context", 200, "{}"),
+            route("POST", JOBS, 401, "{}"),
+        ]);
+
+        let error = client_for(&server)
+            .async_search("index=_internal | stats count", "-5m", "now", 10)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, SplunkError::AuthFailed { .. }), "{error:?}");
+        assert_eq!(job_posts(&server), 1);
+    }
+
+    #[tokio::test]
+    async fn async_search_returns_results_after_the_session_check() {
+        let server = TestServer::start(vec![
+            route("GET", "/services/authentication/current-context", 200, "{}"),
+            route("POST", JOBS, 201, r#"{"sid":"1"}"#),
+            route(
+                "GET",
+                "/services/search/jobs/1/results",
+                200,
+                r#"{"results":[{"count":"15"}]}"#,
+            ),
+            route(
+                "GET",
+                "/services/search/jobs/1",
+                200,
+                r#"{"entry":[{"content":{"sid":"1","is_done":true,"result_count":1}}]}"#,
+            ),
+        ]);
+
+        let results = client_for(&server)
+            .async_search("index=_internal | stats count", "-5m", "now", 10)
+            .await
+            .expect("search succeeds");
+
+        assert_eq!(results.results.len(), 1);
+        assert_eq!(job_posts(&server), 1);
     }
 }
 
