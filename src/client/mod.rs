@@ -567,6 +567,11 @@ fn parse_export_results(raw: &str) -> Result<SplunkResults> {
                 message: "Splunk returned a non-JSON export response".into(),
             })?;
         if let Some(result) = parsed.get("result") {
+            // Preview lines are partial, in-progress rows; only final rows are
+            // returned, so an aggregate such as `stats count` yields one row.
+            if parsed.get("preview").and_then(serde_json::Value::as_bool) == Some(true) {
+                continue;
+            }
             let row = serde_json::from_value::<SplunkResultRow>(result.clone())?;
             results.push(row);
         } else if parsed
@@ -800,6 +805,15 @@ mod auth_tests {
                 .results
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn export_stats_returns_only_the_final_row_not_preview_partials() {
+        let raw = include_str!("fixtures/export_stats_count.ndjson");
+        let results = parse_export_results(raw).unwrap();
+        assert_eq!(results.results.len(), 1, "preview rows must not be returned");
+        assert_eq!(results.results[0]["count"], serde_json::json!("15"));
+        assert!(!results.preview);
     }
 
     #[test]
