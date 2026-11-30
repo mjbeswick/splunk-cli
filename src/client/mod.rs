@@ -296,14 +296,7 @@ impl SplunkClient {
         self.log(&format!("async search: {query}"));
         let search = normalize_query(query);
 
-        // Job creation is a POST that is never replayed. Check the session with a
-        // read first, so an expired session is renewed where the read can be
-        // retried safely, and the job POST is sent once with a valid session.
-        self.get(
-            "/services/authentication/current-context",
-            &[("output_mode", "json".to_string())],
-        )
-        .await?;
+        self.check_session().await?;
 
         let create_resp = self
             .post(
@@ -333,6 +326,18 @@ impl SplunkClient {
             .await?;
         let results: SplunkResults = results_resp.json().await?;
         Ok(results)
+    }
+
+    /// Job creation is a POST that is never replayed. Check the session with a
+    /// read first, so an expired session is renewed where the read can be
+    /// retried safely, and the job POST is then sent once with a valid session.
+    async fn check_session(&self) -> Result<()> {
+        self.get(
+            "/services/authentication/current-context",
+            &[("output_mode", "json".to_string())],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn poll_job(&self, sid: &str) -> Result<()> {
@@ -425,6 +430,8 @@ impl SplunkClient {
             Some(a) => format!("/servicesNS/-/{a}/saved/searches/{encoded_name}/dispatch"),
             None => format!("/services/saved/searches/{encoded_name}/dispatch"),
         };
+
+        self.check_session().await?;
 
         let dispatch_resp = self.post(&path, &form).await?;
         let dispatch_data: JobCreateResponse = dispatch_resp.json().await?;
@@ -743,6 +750,33 @@ mod async_search_tests {
             job_posts(&server),
             0,
             "job POST must not be sent without a valid session"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_search_dispatch_checks_the_session_before_dispatching() {
+        let server = TestServer::start(vec![
+            route("GET", "/services/authentication/current-context", 401, "{}"),
+            route(
+                "POST",
+                "/services/saved/searches/nightly/dispatch",
+                201,
+                r#"{"sid":"1"}"#,
+            ),
+        ]);
+
+        let error = client_for(&server)
+            .run_saved_search("nightly", None, None, None)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, SplunkError::AuthFailed { .. }), "{error:?}");
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.starts_with("POST ") && request.ends_with("/dispatch")),
+            "dispatch POST must not be sent without a valid session"
         );
     }
 
